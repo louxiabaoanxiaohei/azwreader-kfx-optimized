@@ -291,7 +291,7 @@ local function decode_entity(book, record)
     return parse_ion_stream(read_at(book.file, book.size, record.offset, record.size), book.symbols)
 end
 
-local function index_container(file, size, preview)
+local function index_container(file, size, preview, requested_types)
     if size < 18 then error("not a KFX CONT container") end
     local header = read_at(file, size, 0, 18)
     if header:sub(1, 4) ~= "CONT" then error("not a KFX CONT container") end
@@ -312,7 +312,7 @@ local function index_container(file, size, preview)
     if not table_offset or not table_length or table_length % 24 ~= 0 then error("invalid KFX entity table") end
     local index = read_at(file, size, table_offset, table_length)
     local book = { file = file, size = size, symbols = symbols, by_type = {}, entity_count = #index / 24 }
-    local wanted = preview and PREVIEW_TYPES or READING_TYPES
+    local wanted = requested_types or (preview and PREVIEW_TYPES or READING_TYPES)
     for p = 1, #index, 24 do
         local iid, tid = le32(index, p), le32(index, p + 4)
         local ftype = symbols[tid] or ("$" .. tostring(tid))
@@ -941,7 +941,173 @@ function M.inspect(path)
 end
 
 function M.extract(path)
-    return load_or_extract(path, false)
+    local info = load_or_extract(path, false)
+    if info.html_path and info.metadata and info.metadata.fixed_layout then
+        local ok, variant, image_ids = pcall(function()
+            return require("kfxcomiclayout").prepare(info.html_path, write_atomic)
+        end)
+        if ok and variant then
+            info.html_path = variant
+            info.comic_layout = true
+            info.comic_image_ids = image_ids
+            logger.info("AZW/KFX Reader: comic layout", path, "image pages", #image_ids)
+        elseif not ok then
+            logger.warn("AZW/KFX Reader: comic layout failed", tostring(variant))
+        end
+    end
+    return info
+end
+
+
+-- Native position lookup reads only position-index fragments, and is never
+-- called by inspect() or extract(). The original HTML and cache version remain
+-- byte-for-byte compatible with existing progress, annotations and covers.
+local POSITION_TYPES = { ["$264"] = true, ["$265"] = true, ["$609"] = true }
+
+local function uint(value)
+    local n = tonumber(value)
+    if not n or n < 0 or n > 4294967295 or n ~= math.floor(n) then return nil end
+    return n
+end
+
+local function section_chunks(list, start_pid, delta, request)
+    if type(list) ~= "table" or #list < 2 then error("missing position chunks") end
+    local pid, eid, offset = 0, 0, 0
+    local found
+    for i, raw in ipairs(list) do
+        local entry = unwrap(raw)
+        local next_pid, next_eid, next_offset
+        if type(entry) == "number" then
+            next_pid, next_eid, next_offset = entry, eid + 1, 0
+        elseif type(entry) == "table" then
+            next_pid = entry[1] or entry["$184"]
+            next_eid = entry[2] or entry["$185"]
+            next_offset = entry[3] or entry["$143"] or 0
+        end
+        next_pid, next_eid, next_offset = uint(next_pid), uint(next_eid), uint(next_offset)
+        if not next_pid or not next_eid or not next_offset then error("invalid position chunk") end
+        if delta then next_pid = next_pid + pid end
+        if next_pid < pid then error("non-monotonic position index") end
+        if i > 1 and next_pid > pid and eid == request.eid
+                and request.offset >= offset and request.offset <= offset + next_pid - pid then
+            local translated = start_pid + pid + request.offset - offset
+            if not request.pid or translated == request.pid then
+                if found and found ~= translated then error("ambiguous position coordinate") end
+                found = translated
+            end
+        end
+        pid, eid, offset = next_pid, next_eid, next_offset
+    end
+    if eid ~= 0 or offset ~= 0 then error("missing position index terminator") end
+    return found, pid
+end
+
+local function eid_section(book, eid)
+    local sections = book.native_sections or entity(book, "$264", "$264") or entity(book, "$264")
+    book.native_sections = sections
+    local found
+    for _, raw in ipairs(sections or {}) do
+        local section = unwrap(raw)
+        if type(section) == "table" then
+            for _, value0 in ipairs(section["$181"] or {}) do
+                local value = unwrap(value0)
+                local matched
+                if type(value) == "table" then
+                    local first, count = uint(value[1]), uint(value[2])
+                    matched = first and count and eid >= first and eid < first + count
+                else
+                    matched = uint(value) == eid
+                end
+                if matched then
+                    local name = section["$174"]
+                    if found and found ~= name then error("ambiguous position section") end
+                    found = name
+                end
+            end
+        end
+    end
+    return found
+end
+
+local function resolve_native_position(book, request)
+    local fragment = book.native_position_index or entity(book, "$265", "$265") or entity(book, "$265")
+    book.native_position_index = fragment
+    if type(fragment) ~= "table" then error("KFX position index is unavailable") end
+    local found, section_name, max_pid
+    if #fragment > 0 then
+        section_name = eid_section(book, request.eid)
+        if not section_name or (request.section and request.section ~= section_name) then
+            error("position section could not be matched")
+        end
+        found, max_pid = section_chunks(fragment, 0, false, request)
+    else
+        local sections = fragment["$181"]
+        if type(sections) ~= "table" then error("invalid section position index") end
+        local previous_end = 0
+        for _, raw in ipairs(sections) do
+            local section = unwrap(raw)
+            local name = section["$174"]
+            local start_pid, length = uint(section["$184"]), uint(section["$144"])
+            if type(name) ~= "string" or not start_pid or not length or start_pid ~= previous_end then
+                error("invalid section position bounds")
+            end
+            previous_end = start_pid + length
+            local matches = request.section and request.section == name
+                or not request.section and request.pid and request.pid >= start_pid and request.pid <= previous_end
+            if matches and length > 0 then
+                local spim = book.native_section_name == name and book.native_section_index or entity(book, "$609", name)
+                book.native_section_name, book.native_section_index = name, spim
+                if type(spim) ~= "table" then error("position section index is missing") end
+                local candidate, actual_length = section_chunks(spim["$181"], start_pid, true, request)
+                if actual_length ~= length then error("position section length mismatch") end
+                if candidate then
+                    if found and (found ~= candidate or section_name ~= name) then error("ambiguous position section") end
+                    found, section_name = candidate, name
+                end
+            end
+        end
+        max_pid = previous_end
+    end
+    if not found or not section_name or not max_pid or max_pid <= 0 or found > max_pid then
+        error("exact KFX position could not be matched")
+    end
+    return { eid = request.eid, offset = request.offset, pid = found,
+        section = section_name, percent = 100 * found / max_pid }
+end
+
+local function valid_position_request(request)
+    return type(request) == "table" and uint(request.eid) and uint(request.offset)
+        and (request.pid == nil or uint(request.pid))
+        and (request.pid ~= nil or type(request.section) == "string")
+end
+
+-- A manual batch (for annotations) opens the container and position fragment
+-- index once. Results are validated individually and no index survives the
+-- callback. Cover extraction and regular reading do not use this entry point.
+function M.withNativePositions(path, callback)
+    local ok, result = pcall(function()
+        local size = assert(lfs.attributes(path, "size"), "cannot read KFX size")
+        return with_file(path, "rb", function(file)
+            local book = index_container(file, size, true, POSITION_TYPES)
+            return callback(function(request)
+                if not valid_position_request(request) then return nil, "invalid position request" end
+                local resolved, position = pcall(resolve_native_position, book, request)
+                if not resolved then return nil, tostring(position) end
+                return position
+            end)
+        end)
+    end)
+    if not ok then return nil, tostring(result) end
+    return result
+end
+
+function M.nativePosition(path, request)
+    if not valid_position_request(request) then return nil, "invalid position request" end
+    return M.withNativePositions(path, function(resolve)
+        local position, err = resolve(request)
+        if not position then error(err, 0) end
+        return position
+    end)
 end
 
 return M

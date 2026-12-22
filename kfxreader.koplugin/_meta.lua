@@ -1,6 +1,6 @@
 return {
-    name = "azwreader",
-    fullname = "AZW/KF8/KFX Reader",
+    name = "kfxreader",
+    fullname = "KFXreader",
     description = "Reads DRM-free Amazon AZW/AZW3/KFX books with native MOBI/KF8/KFX extraction.",
-    version = "0.14.0-local.1",
+    version = "0.16.1",
 }

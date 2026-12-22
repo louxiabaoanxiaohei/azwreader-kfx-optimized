@@ -6,8 +6,9 @@ local RenderImage = require("ui/renderimage")
 local logger = require("logger")
 
 local LegacyAZWDocument = CreDocument:extend{
+    -- Keep the provider ID used by existing KOReader book settings.
     provider = "azwreader",
-    provider_name = "AZW/KF8 Reader",
+    provider_name = "KFXreader",
 }
 
 function LegacyAZWDocument:init()

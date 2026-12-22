@@ -142,7 +142,7 @@ function M.inspect(path)
             '</head><body><h1>' .. title .. '</h1>',
             author ~= "" and ('<p>' .. author .. '</p>') or "",
             '<p>This AZW is DRM-encrypted (MOBI encryption type ' .. tostring(encryption) .. ').</p>',
-            '<p>AZW/KF8 Reader can display its embedded metadata and cover, but cannot decrypt the book text.</p>',
+            '<p>KFXreader can display its embedded metadata and cover, but cannot decrypt the book text.</p>',
             '</body></html>'
         }, "\n")
         write_all(notice_path, html)
